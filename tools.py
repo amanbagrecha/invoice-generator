@@ -409,3 +409,25 @@ def remove_attachment(invoice: str, attachment: str, client: str = ""):
 
 def fx_rate(base: str, quote: str):
     return backend.main(action="fx_rate", base=base, quote=quote)
+
+
+def export_invoice_pdf(invoice: str, client: str = "", dest_dir: str = ""):
+    import pdf_export
+    return pdf_export.export_pdf(invoice, client, dest_dir)
+
+
+TOOLS = {f.__name__: f for f in (
+    get_settings, update_settings, list_clients, create_client, rename_client, delete_client,
+    list_invoices, get_invoice, create_invoice, update_invoice, duplicate_invoice, delete_invoice,
+    attach_file, remove_attachment, fx_rate, export_invoice_pdf,
+)}
+
+
+def main(tool: str = "list_invoices", args: dict = None):
+    if tool not in TOOLS:
+        raise ValueError(f"unknown tool {tool!r}; one of {sorted(TOOLS)}")
+    if isinstance(args, str):
+        args = json.loads(args) if args.strip() else {}
+    if args is not None and not isinstance(args, dict):
+        raise ValueError("args must be an object of the tool's arguments")
+    return TOOLS[tool](**(args or {}))

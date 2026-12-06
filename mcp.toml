@@ -105,3 +105,10 @@ description = "Reference exchange rate from `base` to `quote` currency (ISO code
 file = "tools.py"
 entrypoint = "fx_rate"
 signature = "fx_rate(base: str, quote: str)"
+
+[[tool]]
+name = "export_invoice_pdf"
+description = "Export one invoice (by id or number, e.g. FUSED-2026-012) to a PDF file, rendered headlessly with the same page layout, theme and attachment pages as the app's Download PDF. The file is named <invoice number>.pdf and placed in `dest_dir` (default ~/Fused/Invoices, made if missing); an existing file is never overwritten, a -2, -3 suffix is used instead. Invoice data is left untouched. Returns path (absolute) and size (bytes), plus size_kb, dir, invoice, client and total. `client` is only needed if the number is used by several clients. Needs Google Chrome, Chromium, Edge or Brave installed."
+file = "tools.py"
+entrypoint = "export_invoice_pdf"
+signature = "export_invoice_pdf(invoice: str, client: str='', dest_dir: str='')"

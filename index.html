@@ -94,7 +94,11 @@
   .inv-table .num { font-weight: 600; }
   .inv-table td.ops { text-align: right; white-space: nowrap; }
   .inv-table td.ops .icon-btn { opacity: 0; }
-  .inv-table tr:hover td.ops .icon-btn { opacity: 1; }
+  .inv-table tr:hover td.ops .icon-btn, .inv-table tr:focus-within td.ops .icon-btn { opacity: 1; }
+  .inv-table td.ops .btn.sm { margin-right: 6px; vertical-align: middle; }
+  .inv-table .row-open { border: none; background: none; padding: 0; font-weight: 600; color: inherit; text-align: left; }
+  .inv-table .row-open:hover { text-decoration: underline; }
+  .inv-table button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
   .inv-scroll { overflow-x: auto; background: var(--card); border: 0.5px solid var(--hair);
     border-radius: var(--radius-lg); }
@@ -273,6 +277,10 @@
     color: #fff; padding: 9px 16px; border-radius: var(--radius); font-size: 13px; z-index: 200;
     display: none; max-width: 70vw; box-shadow: 0 6px 20px rgba(20,20,15,.24); }
   #toast.err { background: #8a2f2f; }
+  #toast .tpath { font-family: ui-monospace, Menlo, monospace; font-size: 12px; word-break: break-all; }
+  #toast .tacts { display: inline-flex; gap: 12px; margin-left: 12px; }
+  #toast .tacts a, #toast .tacts button { color: #fff; background: none; border: none; padding: 0; font: inherit;
+    text-decoration: underline; cursor: pointer; }
   #boot { position: fixed; inset: 0; display: grid; place-items: center; color: var(--ink-3);
     font-size: 14px; background: var(--bg); z-index: 300; text-align: center; line-height: 1.7; }
 
@@ -371,19 +379,32 @@ const FILTERS = [
   { key: "all", label: "All", test: () => true, empty: "" },
 ];
 
+const EXPORT_PY = "./pdf_export.py";
+
 const state = {
-  clients: [], selClient: "",
+  view: "", clients: [], selClient: "",
   client: "", routeId: "", doc: null, attachDir: "",
   pending: null,          // {client, doc, attach_dir} composed but unsaved
-  filter: loadFilter(),   // library filter key, remembered across sessions
+  filter: "outstanding",  // library filter key, from the `filter` URL param
+  lib: null,              // {host, client, invoices} last rendered invoice table
 };
 
-function loadFilter() {
-  try { const f = localStorage.getItem("invoices.filter"); if (FILTERS.some((x) => x.key === f)) return f; }
-  catch {}
-  return "outstanding";
+function readFilter() {
+  const f = fused.params.get("filter");
+  return FILTERS.some((x) => x.key === f) ? f : "outstanding";
 }
-function saveFilter(f) { try { localStorage.setItem("invoices.filter", f); } catch {} }
+
+function isPreview() {
+  if (new URLSearchParams(location.search).get("_preview") === "1") return true;
+  try {
+    let w = window;
+    while (w.parent && w.parent !== w) {
+      w = w.parent;
+      if (new URLSearchParams(w.location.search).get("_preview") === "1") return true;
+    }
+  } catch (e) {}
+  return false;
+}
 
 // ---------- plumbing ----------
 function py(params, opts) {
@@ -395,11 +416,29 @@ function py(params, opts) {
   return fused.runPython(PY, clean, opts);
 }
 let toastTimer = 0;
-function toast(msg, err = false) {
+function toast(msg, err = false, extra = null) {
   const t = $("toast");
   t.textContent = msg; t.className = err ? "err" : ""; t.style.display = "block";
+  if (extra?.path) {
+    const path = document.createElement("div");
+    path.className = "tpath";
+    path.textContent = extra.path;
+    t.appendChild(path);
+  }
+  if (extra?.actions?.length) {
+    const acts = document.createElement("span");
+    acts.className = "tacts";
+    for (const a of extra.actions) {
+      const el = document.createElement(a.href ? "a" : "button");
+      el.textContent = a.label;
+      if (a.href) { el.href = a.href; el.target = "_blank"; el.rel = "noopener"; }
+      else el.addEventListener("click", a.onClick);
+      acts.appendChild(el);
+    }
+    t.appendChild(acts);
+  }
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.style.display = "none"; }, err ? 6000 : 3200);
+  toastTimer = setTimeout(() => { t.style.display = "none"; }, extra ? 15000 : err ? 6000 : 3200);
 }
 async function act(fn) {
   try { await fn(); }
@@ -823,18 +862,25 @@ function onDocChange() {
 
 // ---------- routing ----------
 function showView(name) {
+  state.view = name;
   $("library").classList.toggle("hidden", name !== "library");
   $("editor").classList.toggle("hidden", name !== "editor");
 }
 async function route() {
+  state.filter = readFilter();
+  syncSettings();
   const edit = fused.params.get("edit") || "";
   const m = edit.match(/^([^/]+)\/(.+)$/);
   if (m) {
     const [, client, id] = m;
-    if (state.doc && state.client === client && state.routeId === id) return; // already showing it
+    if (state.doc && state.client === client && state.routeId === id) { applySections(); return; }
     return openEditor(client, id);
   }
   const c = fused.params.get("client") || "";
+  if (state.view === "library" && state.lib && (!c || c === state.selClient)) {
+    renderInvTable(state.lib.host, state.lib.client, state.lib.invoices);
+    return;
+  }
   if (c) state.selClient = c;
   return openLibrary();
 }
@@ -867,18 +913,16 @@ function renderClients() {
     b.className = "client-row" + (c.slug === state.selClient ? " on" : "");
     b.innerHTML = `<span class="nm"></span><span class="ct">${c.invoice_count}</span>`;
     b.querySelector(".nm").textContent = c.name;
-    b.addEventListener("click", () => act(async () => {
-      fused.params.set("client", c.slug);
-      state.selClient = c.slug;
-      renderClients();
-      await renderLibMain();
-    }));
+    b.setAttribute("aria-label", `${c.name}, ${c.invoice_count} invoice${c.invoice_count === 1 ? "" : "s"}`);
+    if (c.slug === state.selClient) b.setAttribute("aria-current", "true");
+    b.addEventListener("click", () => fused.params.set("client", c.slug));
     list.appendChild(b);
   }
 }
 
 async function renderLibMain() {
   const main = $("libMain");
+  state.lib = null;
   if (!state.clients.length) {
     main.innerHTML = `<div class="empty"><p>Add your first client to start invoicing.</p>
       <button class="btn primary" id="firstClientBtn">Add your first client</button></div>`;
@@ -959,6 +1003,7 @@ function buildInvTable(host, client, invoices) {
         </svg>
       </button></td>
       <td class="ops">
+        <button class="btn sm" data-op="pdf" title="Save a PDF to ~/Fused/Invoices">Download PDF</button>
         <button class="icon-btn" data-op="dup" title="Duplicate">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
         </button>
@@ -966,7 +1011,17 @@ function buildInvTable(host, client, invoices) {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
         </button>
       </td>`;
-    tr.children[0].textContent = inv.number;
+    tr.dataset.invoice = inv.number;
+    tr.dataset.id = inv.id;
+    const open = document.createElement("button");
+    open.className = "row-open";
+    open.dataset.op = "open";
+    open.textContent = inv.number;
+    open.setAttribute("aria-label", `Open ${inv.number}`);
+    tr.children[0].appendChild(open);
+    const aria = { sent: sentTitle, paid: paidTitle, dup: "Duplicate", del: "Delete", pdf: "Download PDF" };
+    for (const b of tr.querySelectorAll("button[data-op]"))
+      if (aria[b.dataset.op]) b.setAttribute("aria-label", `${aria[b.dataset.op]}: ${inv.number}`);
     if (inv.attachments) {
       const clip = document.createElement("span");
       clip.className = "att-badge";
@@ -984,9 +1039,14 @@ function buildInvTable(host, client, invoices) {
     tr.children[3].textContent = fmtMoney(inv.total, inv.currency);
     tr.addEventListener("click", (e) => {
       const op = e.target.closest("[data-op]");
+      if (op && op.dataset.op === "open") {
+        fused.params.set("edit", `${client.slug}/${inv.id}`);
+        return;
+      }
       if (op) {
         e.stopPropagation();
-        if (op.dataset.op === "paid" || op.dataset.op === "sent") act(async () => {
+        if (op.dataset.op === "pdf") act(() => exportPdf(client, inv, op));
+        else if (op.dataset.op === "paid" || op.dataset.op === "sent") act(async () => {
           const r = await py({ action: "load_invoice", client: client.slug, id: inv.id });
           const d = asObj(r.doc);
           toggleFlag(d, op.dataset.op);
@@ -1025,7 +1085,28 @@ function buildInvTable(host, client, invoices) {
   return wrap;
 }
 
+async function exportPdf(client, inv, btn) {
+  if (btn.disabled) return;
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Exporting…";
+  try {
+    const r = await fused.runPython(EXPORT_PY, { invoice: inv.id, client: client.slug }, { key: null });
+    toast(`${r.invoice} PDF saved (${r.size_kb} KB):`, false, {
+      path: r.path,
+      actions: [
+        { label: "Open", href: fused.rawUrl(r.path) },
+        { label: "Copy path", onClick: () => navigator.clipboard?.writeText(r.path).then(() => toast("Path copied")) },
+      ],
+    });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
 function renderInvTable(host, client, invoices) {
+  state.lib = { host, client, invoices };
   if (!invoices.length) {
     host.innerHTML = `<div class="empty"><p>No invoices yet.</p>
       <button class="btn" id="emptyNewBtn">New invoice</button></div>`;
@@ -1051,11 +1132,8 @@ function renderInvTable(host, client, invoices) {
     b.className = "view-tab" + (flt === f ? " on" : "");
     b.innerHTML = `<span></span><span class="ct">${invoices.filter(flt.test).length}</span>`;
     b.firstElementChild.textContent = flt.label;
-    b.addEventListener("click", () => {
-      state.filter = flt.key;
-      saveFilter(flt.key);
-      renderInvTable(host, client, invoices);
-    });
+    b.setAttribute("aria-pressed", flt === f ? "true" : "false");
+    b.addEventListener("click", () => fused.params.set("filter", flt.key));
     tabs.appendChild(b);
   }
   host.appendChild(tabs);
@@ -1103,8 +1181,19 @@ function newClient() {
 $("newClientBtn").addEventListener("click", newClient);
 
 // ---------- settings ----------
+let settingsModal = null, settingsOpening = false;
+function syncSettings() {
+  const want = fused.params.get("panel") === "settings";
+  if (want && !settingsModal && !settingsOpening) act(openSettings);
+  else if (!want && settingsModal) settingsModal.close(null);
+}
 async function openSettings() {
-  const s = asObj((await py({ action: "get_settings" })).settings);
+  settingsOpening = true;
+  let s;
+  try { s = asObj((await py({ action: "get_settings" }, { key: "settings" })).settings); }
+  catch (err) { fused.params.set("panel", null); throw err; }
+  finally { settingsOpening = false; }
+  if (fused.params.get("panel") !== "settings") return;
   const m = modal(`
     <h3>My details</h3>
     <div class="set-grid">
@@ -1150,9 +1239,13 @@ async function openSettings() {
     toast("Details saved");
     m.close(true);
   }));
-  return m.done;
+  settingsModal = m;
+  m.done.then(() => {
+    settingsModal = null;
+    if (fused.params.get("panel") === "settings") fused.params.set("panel", null);
+  });
 }
-$("settingsBtn").addEventListener("click", () => act(openSettings));
+$("settingsBtn").addEventListener("click", () => fused.params.set("panel", "settings"));
 
 // ---------- editor ----------
 async function openEditor(client, id) {
@@ -1216,7 +1309,10 @@ function updateTopbar() {
   $("paidBtn").textContent = d.paid ? "Mark as unpaid" : "Mark as paid";
 }
 
-$("backBtn").addEventListener("click", () => { fused.params.set("edit", null); });
+$("backBtn").addEventListener("click", () => {
+  fused.params.set("open", null);
+  fused.params.set("edit", null);
+});
 $("numInput").addEventListener("input", () => {
   if (!state.doc) return;
   state.doc.number = $("numInput").value;
@@ -1305,21 +1401,21 @@ function buildForm() {
       <div class="trow"><span>Shipping</span><input type="number" min="0" step="any" data-path="shipping" data-num></div>
       <div class="tsum" id="totalsSum"></div>
     </div>
-    <details class="disc"${doc.attachments.length ? " open" : ""}><summary><span id="attSummary">Attachments</span></summary>
+    <details class="disc" data-sec="att"${doc.attachments.length ? " open" : ""}><summary><span id="attSummary">Attachments</span></summary>
       <div class="disc-body">
         <div class="att-list" id="attList"></div>
         <button class="link-btn" id="addAttBtn">+ Add attachment (PDF or image)</button>
         <label class="att-check"><input type="checkbox" data-path="attach_list">List them on the invoice</label>
       </div></details>
-    <details class="disc"${doc.notes ? " open" : ""}><summary>Notes</summary>
+    <details class="disc" data-sec="notes"${doc.notes ? " open" : ""}><summary>Notes</summary>
       <div class="disc-body"><textarea data-path="notes" rows="3"></textarea></div></details>
-    <details class="disc"${doc.terms ? " open" : ""}><summary>Terms</summary>
+    <details class="disc" data-sec="terms"${doc.terms ? " open" : ""}><summary>Terms</summary>
       <div class="disc-body"><textarea data-path="terms" rows="3"></textarea></div></details>
-    <details class="disc"${(doc.payment || []).some((r) => r.label || r.value) ? " open" : ""}><summary>Payment details</summary>
+    <details class="disc" data-sec="pay"${(doc.payment || []).some((r) => r.label || r.value) ? " open" : ""}><summary>Payment details</summary>
       <div class="disc-body"><div class="kv" data-kvpath="payment"></div></div></details>
-    <details class="disc"${doc.signature ? " open" : ""}><summary>Signature</summary>
+    <details class="disc" data-sec="sig"${doc.signature ? " open" : ""}><summary>Signature</summary>
       <div class="disc-body"><div class="imgchip" id="sigChip"></div></div></details>
-    <details class="disc"${doc.fx ? " open" : ""}><summary>Currency reference</summary>
+    <details class="disc" data-sec="fx"${doc.fx ? " open" : ""}><summary>Currency reference</summary>
       <div class="disc-body">
         <div class="fx-row">
           <input type="checkbox" id="fxOn">
@@ -1349,7 +1445,24 @@ function buildForm() {
   renderFxLine();
   if (doc.status === "final")
     form.querySelectorAll("input, select, textarea, button").forEach((el) => { el.disabled = true; });
+  applySections();
 }
+
+function applySections() {
+  const v = fused.params.get("open");
+  if (v == null) return;
+  const on = new Set(v.split(","));
+  $("form").querySelectorAll("details[data-sec]").forEach((d) => { d.open = on.has(d.dataset.sec); });
+}
+$("form").addEventListener("click", (e) => {
+  const sum = e.target.closest("details[data-sec] > summary");
+  if (!sum) return;
+  e.preventDefault();
+  const d = sum.parentElement;
+  d.open = !d.open;
+  const on = [...$("form").querySelectorAll("details[data-sec]")].filter((x) => x.open).map((x) => x.dataset.sec);
+  fused.params.set("open", on.length ? on.join(",") : "none");
+});
 
 $("form").addEventListener("input", (e) => {
   const el = e.target, p = el.dataset.path;
@@ -1600,6 +1713,7 @@ new ResizeObserver(() => { if (state.doc) fitPreview(); }).observe($("previewPan
 
 // ---------- boot ----------
 async function boot() {
+  if (isPreview()) { $("boot").textContent = "Invoices"; return; }
   try {
     try { await py({ action: "health" }); }
     catch { await py({ action: "health" }); }   // one retry: engine warm-up
